@@ -138,6 +138,16 @@ if (GUI)
     endif()
 endif()
 
+# Custom static build: Qt SQL/TLS backends are plugins in a static Qt build.
+# Link them in so the default SQLite resume-data storage and HTTPS work in a
+# single self-contained binary.
+if (TARGET Qt6::QSQLiteDriverPlugin)
+    qt_import_plugins(qbt_app INCLUDE Qt6::QSQLiteDriverPlugin)
+endif()
+if (TARGET Qt6::QTlsBackendOpenSSLPlugin)
+    qt_import_plugins(qbt_app INCLUDE Qt6::QTlsBackendOpenSSLPlugin)
+endif()
+
 if (STACKTRACE)
     target_compile_definitions(qbt_app PRIVATE STACKTRACE)
 

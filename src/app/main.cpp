@@ -178,6 +178,12 @@ namespace
 // Main
 int main(int argc, char *argv[])
 {
+    // Custom static build: the target's /etc/ssl/openssl.cnf activates provider
+    // modules that do not exist in a no-module static OpenSSL. Loading it makes
+    // OPENSSL_init_ssl() fail (and Qt then rejects the TLS backend), so use an
+    // empty config and rely on OpenSSL's built-in default provider.
+    qputenv("OPENSSL_CONF", "/dev/null");
+
 #ifdef DISABLE_GUI
     setvbuf(stdout, nullptr, _IONBF, 0);
 #endif
