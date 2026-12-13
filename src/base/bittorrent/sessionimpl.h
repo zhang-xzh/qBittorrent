@@ -36,6 +36,7 @@
 
 #include <libtorrent/fwd.hpp>
 #include <libtorrent/portmap.hpp>
+#include <libtorrent/time.hpp>
 #include <libtorrent/torrent_handle.hpp>
 
 #include <QtContainerFwd>
@@ -818,9 +819,56 @@ namespace BitTorrent
         CachedSettingValue<TorrentContentRemoveOption> m_torrentContentRemoveOption;
         SettingValue<bool> m_startPaused;
 
-        lt::session *m_nativeSession = nullptr;
-        NativeSessionExtension *m_nativeSessionExtension = nullptr;
+        // Multi-session design (single process, single external port shared via
+        // SO_REUSEPORT): each sub-session runs its own libtorrent network
+        // thread. Torrents are sharded across sub-sessions by info-hash.
+        static constexpr int SUB_SESSION_COUNT = 4;
 
+        struct SubSession
+        {
+            lt::session *nativeSession = nullptr;
+            std::shared_ptr<NativeSessionExtension> extension;
+            // last cumulative counters, used to compute combined rates
+            lt::time_point statsTimestamp {};
+            int64_t totalDownload = 0;
+            int64_t totalUpload = 0;
+            int64_t ipOverheadDownload = 0;
+            int64_t ipOverheadUpload = 0;
+            int64_t dhtDownload = 0;
+            int64_t dhtUpload = 0;
+            int64_t trackerDownload = 0;
+            int64_t trackerUpload = 0;
+            int64_t totalPayloadDownload = 0;
+            int64_t totalPayloadUpload = 0;
+            int64_t downloadRate = 0;
+            int64_t uploadRate = 0;
+            int64_t ipOverheadDownloadRate = 0;
+            int64_t ipOverheadUploadRate = 0;
+            int64_t dhtDownloadRate = 0;
+            int64_t dhtUploadRate = 0;
+            int64_t trackerDownloadRate = 0;
+            int64_t trackerUploadRate = 0;
+            int64_t totalWasted = 0;
+            int64_t diskBlocksInUse = 0;
+            int64_t queuedDiskJobs = 0;
+            int64_t diskJobs = 0;
+            int64_t diskJobTime = 0;
+            int64_t requestLatency = 0;
+            // latest gauge values
+            int dhtNodes = 0;
+            int peersCount = 0;
+            int diskReadQueue = 0;
+            int diskWriteQueue = 0;
+            int queuedTrackerAnnounces = 0;
+            bool hasIncomingConnections = false;
+        };
+        std::vector<SubSession> m_subSessions;
+
+        int subSessionIndex(const TorrentID &torrentID) const;
+        lt::session *nativeSession(const int subSession) const;
+        void applySettingsToSubSessions(lt::settings_pack pack, const bool upnpOnlyFirst);
+        void fetchPendingAlertsFrom(const int subSession, const lt::time_duration time = lt::time_duration::zero());
+        int m_currentAlertSubSession = 0;
         bool m_deferredConfigureScheduled = false;
         bool m_IPFilteringConfigured = false;
         mutable bool m_listenInterfaceConfigured = false;
@@ -865,7 +913,9 @@ namespace BitTorrent
         TorrentContentRemover *m_torrentContentRemover = nullptr;
 
         using AddTorrentAlertHandler = std::function<void (const lt::add_torrent_alert *alert)>;
-        QList<AddTorrentAlertHandler> m_addTorrentAlertHandlers;
+        // one FIFO queue per sub-session: add_torrent alerts are dispatched
+        // from the session they were requested on
+        std::vector<QList<AddTorrentAlertHandler>> m_addTorrentAlertHandlers;
 
         QHash<TorrentID, lt::torrent_handle> m_downloadedMetadata;
 

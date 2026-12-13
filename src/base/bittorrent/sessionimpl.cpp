@@ -764,14 +764,16 @@ SessionImpl::SessionImpl(QObject *parent)
 
 SessionImpl::~SessionImpl()
 {
-    m_nativeSession->pause();
+    for (auto &subSession : m_subSessions)
+        subSession.nativeSession->pause();
 
     const auto timeout = (m_shutdownTimeout >= 0) ? (static_cast<qint64>(m_shutdownTimeout) * 1000) : -1;
     const QDeadlineTimer shutdownDeadlineTimer {timeout};
 
     if (m_torrentsQueueChanged)
     {
-        m_nativeSession->post_torrent_updates();
+        for (auto &subSession : m_subSessions)
+            subSession.nativeSession->post_torrent_updates();
         m_torrentsQueueChanged = false;
         m_needSaveTorrentsQueue = true;
     }
@@ -795,8 +797,17 @@ SessionImpl::~SessionImpl()
     m_asyncWorker->clear();
     m_asyncWorker->waitForDone();
 
-    auto *nativeSessionProxy = new lt::session_proxy(m_nativeSession->abort());
-    delete m_nativeSession;
+    auto *nativeSessionProxy = new lt::session_proxy(m_subSessions[0].nativeSession->abort());
+    delete m_subSessions[0].nativeSession;
+    m_subSessions[0].nativeSession = nullptr;
+    for (std::size_t i = 1; i < m_subSessions.size(); ++i)
+    {
+        // The first proxy keeps the shared libtorrent state alive while the
+        // other sessions shut down.
+        m_subSessions[i].nativeSession->abort();
+        delete m_subSessions[i].nativeSession;
+        m_subSessions[i].nativeSession = nullptr;
+    }
 
     qDebug("Deleting resume data storage...");
     delete m_resumeDataStorage;
@@ -1427,14 +1438,14 @@ void SessionImpl::applyBandwidthLimits()
     lt::settings_pack settingsPack;
     settingsPack.set_int(lt::settings_pack::download_rate_limit, downloadSpeedLimit());
     settingsPack.set_int(lt::settings_pack::upload_rate_limit, uploadSpeedLimit());
-    m_nativeSession->apply_settings(std::move(settingsPack));
+    applySettingsToSubSessions(std::move(settingsPack), false);
 }
 
 void SessionImpl::configure()
 {
     const bool isListenInterfaceChanged = !m_listenInterfaceConfigured;
 
-    m_nativeSession->apply_settings(loadLTSettings());
+    applySettingsToSubSessions(loadLTSettings(), false);
     configureComponents();
 
     if (isListenInterfaceChanged && isReannounceWhenAddressChangedEnabled())
@@ -1521,7 +1532,8 @@ void SessionImpl::prepareStartup()
 
         if (!m_refreshEnqueued)
         {
-            m_nativeSession->post_torrent_updates();
+            for (auto &subSession : m_subSessions)
+                subSession.nativeSession->post_torrent_updates();
             m_refreshEnqueued = true;
         }
 
@@ -1722,8 +1734,9 @@ void SessionImpl::processNextResumeData(ResumeSessionContext *context)
 #endif
 
     qDebug() << "Starting up torrent" << torrentID.toString() << "...";
-    m_nativeSession->async_add_torrent(resumeData.ltAddTorrentParams);
-    m_addTorrentAlertHandlers.append([this, resumeData = std::move(resumeData)](const lt::add_torrent_alert *alert) mutable
+    const int subSession = subSessionIndex(torrentID);
+    m_subSessions[subSession].nativeSession->async_add_torrent(resumeData.ltAddTorrentParams);
+    m_addTorrentAlertHandlers[subSession].append([this, resumeData = std::move(resumeData)](const lt::add_torrent_alert *alert) mutable
     {
         if (alert->error)
         {
@@ -1765,7 +1778,10 @@ void SessionImpl::endStartup(ResumeSessionContext *context)
     connect(context, &QObject::destroyed, this, [this]
     {
         if (!m_isPaused)
-            m_nativeSession->resume();
+        {
+            for (auto &subSession : m_subSessions)
+                subSession.nativeSession->resume();
+        }
 
         if (m_refreshEnqueued)
             m_refreshEnqueued = false;
@@ -1802,6 +1818,44 @@ void SessionImpl::endStartup(ResumeSessionContext *context)
         emit startupProgressUpdated(100);
         emit restored();
     });
+}
+
+int SessionImpl::subSessionIndex(const TorrentID &torrentID) const
+{
+    // Single canonical mapping: everything (add/remove paths) converts to
+    // TorrentID first, so add and remove always agree on the sub-session.
+    return static_cast<int>(qHash(torrentID) % static_cast<std::size_t>(SUB_SESSION_COUNT));
+}
+
+lt::session *SessionImpl::nativeSession(const int subSession) const
+{
+    Q_ASSERT((subSession >= 0) && (subSession < SUB_SESSION_COUNT));
+    return m_subSessions[static_cast<std::size_t>(subSession)].nativeSession;
+}
+
+void SessionImpl::applySettingsToSubSessions(lt::settings_pack pack, const bool upnpOnlyFirst)
+{
+    for (int i = 0; i < SUB_SESSION_COUNT; ++i)
+    {
+        lt::settings_pack subPack = pack;
+        if (upnpOnlyFirst && (i > 0))
+        {
+            // Only the first sub-session maps ports via UPnP/NAT-PMP.
+            // Letting every session map the same external port would conflict.
+            subPack.set_bool(lt::settings_pack::enable_upnp, false);
+            subPack.set_bool(lt::settings_pack::enable_natpmp, false);
+        }
+        m_subSessions[static_cast<std::size_t>(i)].nativeSession->apply_settings(std::move(subPack));
+    }
+}
+
+void SessionImpl::fetchPendingAlertsFrom(const int subSession, const lt::time_duration time)
+{
+    if (time > lt::time_duration::zero())
+        m_subSessions[static_cast<std::size_t>(subSession)].nativeSession->wait_for_alert(time);
+
+    m_alerts.clear();
+    m_subSessions[static_cast<std::size_t>(subSession)].nativeSession->pop_alerts(&m_alerts);
 }
 
 void SessionImpl::initializeNativeSession()
@@ -1857,10 +1911,16 @@ void SessionImpl::initializeNativeSession()
 #endif
 
 #if LIBTORRENT_VERSION_NUM < 20100
-    m_nativeSession = new lt::session(sessionParams, lt::session::paused);
+    m_subSessions.resize(SUB_SESSION_COUNT);
+    m_addTorrentAlertHandlers.resize(SUB_SESSION_COUNT);
+    for (int i = 0; i < SUB_SESSION_COUNT; ++i)
+        m_subSessions[i].nativeSession = new lt::session(sessionParams, lt::session::paused);
 #else
     sessionParams.flags |= lt::session::paused;
-    m_nativeSession = new lt::session(sessionParams);
+    m_subSessions.resize(SUB_SESSION_COUNT);
+    m_addTorrentAlertHandlers.resize(SUB_SESSION_COUNT);
+    for (int i = 0; i < SUB_SESSION_COUNT; ++i)
+        m_subSessions[i].nativeSession = new lt::session(sessionParams);
 #endif
 
     LogMsg(tr("Peer ID: \"%1\"").arg(QString::fromStdString(peerId)), Log::INFO);
@@ -1871,24 +1931,31 @@ void SessionImpl::initializeNativeSession()
     LogMsg(tr("Anonymous mode: %1").arg(isAnonymousModeEnabled() ? tr("ON") : tr("OFF")), Log::INFO);
     LogMsg(tr("Encryption support: %1").arg((encryption() == 0) ? tr("ON") : ((encryption() == 1) ? tr("FORCED") : tr("OFF"))), Log::INFO);
 
-    m_nativeSession->set_alert_notify([this]()
+    for (int i = 0; i < SUB_SESSION_COUNT; ++i)
     {
-        QMetaObject::invokeMethod(this, &SessionImpl::readAlerts, Qt::QueuedConnection);
-    });
+        lt::session *nativeSession = m_subSessions[i].nativeSession;
+        nativeSession->set_alert_notify([this]()
+        {
+            QMetaObject::invokeMethod(this, &SessionImpl::readAlerts, Qt::QueuedConnection);
+        });
 
-    // Enabling plugins
-    m_nativeSession->add_extension(&lt::create_smart_ban_plugin);
-    m_nativeSession->add_extension(&lt::create_ut_metadata_plugin);
-    if (isPeXEnabled())
-        m_nativeSession->add_extension(&lt::create_ut_pex_plugin);
+        // Enabling plugins
+        nativeSession->add_extension(&lt::create_smart_ban_plugin);
+        nativeSession->add_extension(&lt::create_ut_metadata_plugin);
+        if (isPeXEnabled())
+            nativeSession->add_extension(&lt::create_ut_pex_plugin);
 #if (LIBTORRENT_VERSION_NUM >= 20100) && TORRENT_USE_I2P
-    if (isI2PPeXEnabled())
-        m_nativeSession->add_extension(&lt::create_i2p_pex_plugin);
+        if (isI2PPeXEnabled())
+            nativeSession->add_extension(&lt::create_i2p_pex_plugin);
 #endif
 
-    auto nativeSessionExtension = std::make_shared<NativeSessionExtension>();
-    m_nativeSession->add_extension(nativeSessionExtension);
-    m_nativeSessionExtension = nativeSessionExtension.get();
+        auto nativeSessionExtension = std::make_shared<NativeSessionExtension>();
+        nativeSession->add_extension(nativeSessionExtension);
+        m_subSessions[i].extension = std::move(nativeSessionExtension);
+
+        LogMsg(tr("Sub-session %1 initialized (network thread %2 of %3)")
+            .arg(QString::number(i), QString::number(i + 1), QString::number(SUB_SESSION_COUNT)), Log::INFO);
+    }
 }
 
 void SessionImpl::processBannedIPs(lt::ip_filter &filter)
@@ -2432,7 +2499,8 @@ void SessionImpl::configurePeerClasses()
         }
         catch (const std::exception &) {}
     }
-    m_nativeSession->set_peer_class_filter(f);
+    for (auto &subSession : m_subSessions)
+        subSession.nativeSession->set_peer_class_filter(f);
 
     lt::peer_class_type_filter peerClassTypeFilter;
     peerClassTypeFilter.add(lt::peer_class_type_filter::tcp_socket, lt::session::tcp_peer_class_id);
@@ -2445,7 +2513,8 @@ void SessionImpl::configurePeerClasses()
         peerClassTypeFilter.disallow(lt::peer_class_type_filter::ssl_utp_socket
             , lt::session::global_peer_class_id);
     }
-    m_nativeSession->set_peer_class_type_filter(peerClassTypeFilter);
+    for (auto &subSession : m_subSessions)
+        subSession.nativeSession->set_peer_class_type_filter(peerClassTypeFilter);
 }
 
 void SessionImpl::enableTracker(const bool enable)
@@ -2627,11 +2696,14 @@ void SessionImpl::banIP(const QString &ip)
     if (ec)
         return;
 
-    invokeAsync([session = m_nativeSession, addr]
+    invokeAsync([this, addr]
     {
-        lt::ip_filter filter = session->get_ip_filter();
-        filter.add_rule(addr, addr, lt::ip_filter::blocked);
-        session->set_ip_filter(std::move(filter));
+        for (auto &subSession : m_subSessions)
+        {
+            lt::ip_filter filter = subSession.nativeSession->get_ip_filter();
+            filter.add_rule(addr, addr, lt::ip_filter::blocked);
+            subSession.nativeSession->set_ip_filter(std::move(filter));
+        }
     });
 
     QStringList bannedIPs = m_bannedIPs;
@@ -2677,7 +2749,7 @@ bool SessionImpl::removeTorrent(const TorrentID &id, const TorrentRemoveOption d
         }
         else
         {
-            m_nativeSession->remove_torrent(nativeHandle, lt::session::delete_partfile);
+            nativeSession(subSessionIndex(torrentID))->remove_torrent(nativeHandle, lt::session::delete_partfile);
         }
     }
     else
@@ -2697,7 +2769,7 @@ bool SessionImpl::removeTorrent(const TorrentID &id, const TorrentRemoveOption d
                 m_moveStorageQueue.erase(iter);
         }
 
-        m_nativeSession->remove_torrent(torrent->nativeHandle(), lt::session::delete_partfile);
+        nativeSession(subSessionIndex(torrentID))->remove_torrent(torrent->nativeHandle(), lt::session::delete_partfile);
     }
 
     // Remove it from torrent resume directory
@@ -2747,7 +2819,7 @@ bool SessionImpl::cancelDownloadMetadata(const TorrentID &id)
     }
 #endif
 
-    m_nativeSession->remove_torrent(nativeHandle);
+    nativeSession(subSessionIndex(getInfoHash(nativeHandle).toTorrentID()))->remove_torrent(nativeHandle);
     return true;
 }
 
@@ -3138,8 +3210,9 @@ bool SessionImpl::addTorrent_impl(const TorrentDescriptor &torrentDescr, const A
                 p.renamed_files[nativeIndexes[i]] = result.fileNames[i].toString().toStdString();
         }
 
-        m_nativeSession->async_add_torrent(p);
-        m_addTorrentAlertHandlers.append(
+        const int subSession = subSessionIndex(TorrentID::fromInfoHash(torrentDescr.infoHash()));
+        m_subSessions[subSession].nativeSession->async_add_torrent(p);
+        m_addTorrentAlertHandlers[subSession].append(
             [this, torrentDescr, loadTorrentParams = std::move(loadTorrentParams)](const lt::add_torrent_alert *alert) mutable
         {
             if (alert->error)
@@ -3204,7 +3277,9 @@ void SessionImpl::enablePortMapping()
         lt::settings_pack settingsPack;
         settingsPack.set_bool(lt::settings_pack::enable_upnp, true);
         settingsPack.set_bool(lt::settings_pack::enable_natpmp, true);
-        m_nativeSession->apply_settings(std::move(settingsPack));
+        // Only the first sub-session maps ports via UPnP/NAT-PMP; the external
+        // port is shared by all sub-sessions.
+        applySettingsToSubSessions(std::move(settingsPack), true);
 
         m_isPortMappingEnabled = true;
 
@@ -3222,7 +3297,7 @@ void SessionImpl::disablePortMapping()
         lt::settings_pack settingsPack;
         settingsPack.set_bool(lt::settings_pack::enable_upnp, false);
         settingsPack.set_bool(lt::settings_pack::enable_natpmp, false);
-        m_nativeSession->apply_settings(std::move(settingsPack));
+        applySettingsToSubSessions(std::move(settingsPack), false);
 
         m_mappedPorts.clear();
         m_isPortMappingEnabled = false;
@@ -3241,7 +3316,7 @@ void SessionImpl::addMappedPorts(const QSet<quint16> &ports)
         for (const quint16 port : ports)
         {
             if (!m_mappedPorts.contains(port))
-                m_mappedPorts.insert(port, m_nativeSession->add_port_mapping(lt::session::tcp, port, port));
+                m_mappedPorts.insert(port, m_subSessions[0].nativeSession->add_port_mapping(lt::session::tcp, port, port));
         }
     });
 }
@@ -3259,7 +3334,7 @@ void SessionImpl::removeMappedPorts(const QSet<quint16> &ports)
                 return false;
 
             for (const lt::port_mapping_t &handle : handles)
-                m_nativeSession->delete_port_mapping(handle);
+                m_subSessions[0].nativeSession->delete_port_mapping(handle);
 
             return true;
         });
@@ -3327,9 +3402,10 @@ bool SessionImpl::downloadMetadata(const TorrentDescriptor &torrentDescr)
 #endif
 
     // Adding torrent to libtorrent session
-    m_nativeSession->async_add_torrent(p);
+    const int subSession = subSessionIndex(id);
+    m_subSessions[subSession].nativeSession->async_add_torrent(p);
     m_downloadedMetadata.insert(id, {});
-    m_addTorrentAlertHandlers.append([this](const lt::add_torrent_alert *alert)
+    m_addTorrentAlertHandlers[subSession].append([this](const lt::add_torrent_alert *alert)
     {
         if (alert->error)
         {
@@ -4463,7 +4539,8 @@ void SessionImpl::pause()
 
     if (isRestored())
     {
-        m_nativeSession->pause();
+        for (auto &subSession : m_subSessions)
+            subSession.nativeSession->pause();
 
         for (TorrentImpl *torrent : asConst(m_torrents))
         {
@@ -4488,7 +4565,10 @@ void SessionImpl::resume()
     if (m_isPaused)
     {
         if (isRestored())
-            m_nativeSession->resume();
+        {
+            for (auto &subSession : m_subSessions)
+                subSession.nativeSession->resume();
+        }
 
         m_isPaused = false;
         emit resumed();
@@ -5445,7 +5525,12 @@ qint64 SessionImpl::freeDiskSpace() const
 
 bool SessionImpl::isListening() const
 {
-    return m_nativeSessionExtension->isSessionListening();
+    for (const auto &subSession : m_subSessions)
+    {
+        if (subSession.extension && subSession.extension->isSessionListening())
+            return true;
+    }
+    return false;
 }
 
 bool SessionImpl::isKnownTorrent(const InfoHash &infoHash) const
@@ -5804,7 +5889,8 @@ bool SessionImpl::addMoveTorrentStorageJob(TorrentImpl *torrent, const Path &new
 
 lt::torrent_handle SessionImpl::reloadTorrent(const lt::torrent_handle &currentHandle, lt::add_torrent_params params)
 {
-    m_nativeSession->remove_torrent(currentHandle, lt::session::delete_partfile);
+    const int subSession = subSessionIndex(getInfoHash(currentHandle).toTorrentID());
+    nativeSession(subSession)->remove_torrent(currentHandle, lt::session::delete_partfile);
 
     auto *const extensionData = new ExtensionData;
     params.userdata = LTClientData(extensionData);
@@ -5813,8 +5899,8 @@ lt::torrent_handle SessionImpl::reloadTorrent(const lt::torrent_handle &currentH
 #endif
 
     // libtorrent will post an add_torrent_alert anyway, so we have to add an empty handler to ignore it.
-    m_addTorrentAlertHandlers.emplaceBack();
-    return m_nativeSession->add_torrent(std::move(params));
+    m_addTorrentAlertHandlers[subSession].emplaceBack();
+    return nativeSession(subSession)->add_torrent(std::move(params));
 }
 
 void SessionImpl::moveTorrentStorage(const MoveStorageJob &job) const
@@ -5852,7 +5938,7 @@ void SessionImpl::handleMoveTorrentStorageJobFinished(const Path &newPath)
         const TorrentID torrentID = getInfoHash(nativeHandle).toTorrentID();
         const RemovingTorrentData &removingTorrentData = m_removingTorrents[torrentID];
         if (removingTorrentData.removeOption == TorrentRemoveOption::KeepContent)
-            m_nativeSession->remove_torrent(nativeHandle, lt::session::delete_partfile);
+            nativeSession(subSessionIndex(torrentID))->remove_torrent(nativeHandle, lt::session::delete_partfile);
     }
 }
 
@@ -6006,7 +6092,8 @@ void SessionImpl::disableIPFilter()
     // applied bans.
     lt::ip_filter filter;
     processBannedIPs(filter);
-    m_nativeSession->set_ip_filter(filter);
+    for (auto &subSession : m_subSessions)
+        subSession.nativeSession->set_ip_filter(filter);
 }
 
 const SessionStatus &SessionImpl::status() const
@@ -6025,8 +6112,11 @@ void SessionImpl::enqueueRefresh()
 
     QTimer::singleShot(refreshInterval(), Qt::CoarseTimer, this, [this]
     {
-        m_nativeSession->post_torrent_updates();
-        m_nativeSession->post_session_stats();
+        for (auto &subSession : m_subSessions)
+        {
+            subSession.nativeSession->post_torrent_updates();
+            subSession.nativeSession->post_session_stats();
+        }
 
         if (m_torrentsQueueChanged)
         {
@@ -6044,7 +6134,8 @@ void SessionImpl::handleIPFilterParsed(const int ruleCount)
     {
         lt::ip_filter filter = m_filterParser->IPfilter();
         processBannedIPs(filter);
-        m_nativeSession->set_ip_filter(filter);
+        for (auto &subSession : m_subSessions)
+            subSession.nativeSession->set_ip_filter(filter);
     }
     LogMsg(tr("Successfully parsed the IP filter file. Number of rules applied: %1").arg(ruleCount));
     emit IPFilterParsed(false, ruleCount);
@@ -6054,7 +6145,8 @@ void SessionImpl::handleIPFilterError()
 {
     lt::ip_filter filter;
     processBannedIPs(filter);
-    m_nativeSession->set_ip_filter(filter);
+    for (auto &subSession : m_subSessions)
+        subSession.nativeSession->set_ip_filter(filter);
 
     LogMsg(tr("Failed to parse the IP filter file"), Log::WARNING);
     emit IPFilterParsed(true, 0);
@@ -6063,10 +6155,13 @@ void SessionImpl::handleIPFilterError()
 void SessionImpl::fetchPendingAlerts(const lt::time_duration time)
 {
     if (time > lt::time_duration::zero())
-        m_nativeSession->wait_for_alert(time);
+        m_subSessions[0].nativeSession->wait_for_alert(time);
 
+    // Drain every sub-session so shutdown/save flows see all alerts.
+    // (Normal dispatch goes through readAlerts, which tracks the origin.)
     m_alerts.clear();
-    m_nativeSession->pop_alerts(&m_alerts);
+    for (auto &subSession : m_subSessions)
+        subSession.nativeSession->pop_alerts(&m_alerts);
 }
 
 void SessionImpl::endAlertSequence(const int alertType, const qsizetype alertCount)
@@ -6096,32 +6191,51 @@ void SessionImpl::setTorrentContentLayout(const TorrentContentLayout value)
     m_torrentContentLayout = value;
 }
 
-// Read alerts sent by libtorrent session
+// Read alerts sent by libtorrent sessions (one network thread each)
 void SessionImpl::readAlerts()
 {
-    fetchPendingAlerts();
-
     Q_ASSERT(m_loadedTorrents.isEmpty());
 
     if (!isRestored())
         m_loadedTorrents.reserve(MAX_PROCESSING_RESUMEDATA_COUNT);
 
-    int previousAlertType = -1;
-    qsizetype alertSequenceSize = 0;
-    for (lt::alert *a : m_alerts)
+    // Schedule at most one refresh per pass. The per-session handlers must NOT
+    // enqueue on their own, otherwise the refresh chains multiply geometrically
+    // with the number of sub-sessions.
+    bool needRefresh = false;
+    for (int i = 0; i < SUB_SESSION_COUNT; ++i)
     {
-        const int alertType = a->type();
-        if ((alertType != previousAlertType) && (previousAlertType != -1))
-        {
-            endAlertSequence(previousAlertType, alertSequenceSize);
-            alertSequenceSize = 0;
-        }
+        m_currentAlertSubSession = i;
+        fetchPendingAlertsFrom(i);
 
-        handleAlert(a);
-        ++alertSequenceSize;
-        previousAlertType = alertType;
+        int previousAlertType = -1;
+        qsizetype alertSequenceSize = 0;
+        for (lt::alert *a : m_alerts)
+        {
+            const int alertType = a->type();
+            if ((alertType != previousAlertType) && (previousAlertType != -1))
+            {
+                endAlertSequence(previousAlertType, alertSequenceSize);
+                alertSequenceSize = 0;
+            }
+
+            if ((alertType == lt::state_update_alert::alert_type)
+                || (alertType == lt::session_stats_alert::alert_type))
+            {
+                needRefresh = true;
+            }
+
+            handleAlert(a);
+            ++alertSequenceSize;
+            previousAlertType = alertType;
+        }
+        endAlertSequence(previousAlertType, alertSequenceSize);
     }
-    endAlertSequence(previousAlertType, alertSequenceSize);
+    if (needRefresh)
+    {
+        m_refreshEnqueued = false;
+        enqueueRefresh();
+    }
 
     // Some torrents may become "finished" after different alerts handling.
     processPendingFinishedTorrents();
@@ -6129,11 +6243,12 @@ void SessionImpl::readAlerts()
 
 void SessionImpl::handleAddTorrentAlert(const lt::add_torrent_alert *alert)
 {
-    Q_ASSERT(!m_addTorrentAlertHandlers.isEmpty());
-    if (m_addTorrentAlertHandlers.isEmpty()) [[unlikely]]
+    QList<AddTorrentAlertHandler> &handlers = m_addTorrentAlertHandlers[m_currentAlertSubSession];
+    Q_ASSERT(!handlers.isEmpty());
+    if (handlers.isEmpty()) [[unlikely]]
         return;
 
-    if (const AddTorrentAlertHandler handleAlert = m_addTorrentAlertHandlers.takeFirst())
+    if (const AddTorrentAlertHandler handleAlert = handlers.takeFirst())
         handleAlert(alert);
 }
 
@@ -6385,7 +6500,8 @@ void SessionImpl::handleMetadataReceivedAlert(const lt::metadata_received_alert 
     if (found)
     {
         const TorrentInfo metadata {*alert->handle.torrent_file()};
-        m_nativeSession->remove_torrent(alert->handle, lt::session::delete_files);
+        const int subSession = subSessionIndex(getInfoHash(alert->handle).toTorrentID());
+        m_subSessions[subSession].nativeSession->remove_torrent(alert->handle, lt::session::delete_files);
 
         emit metadataDownloaded(metadata);
     }
@@ -6564,31 +6680,20 @@ void SessionImpl::handleSessionErrorAlert(const lt::session_error_alert *alert) 
 
 void SessionImpl::handleSessionStatsAlert(const lt::session_stats_alert *alert)
 {
-    if (m_refreshEnqueued)
-        m_refreshEnqueued = false;
-    else
-        enqueueRefresh();
+    SubSession &sub = m_subSessions[m_currentAlertSubSession];
 
-    const int64_t interval = lt::total_microseconds(alert->timestamp() - m_statsLastTimestamp);
+    const int64_t interval = lt::total_microseconds(alert->timestamp() - sub.statsTimestamp);
     if (interval <= 0)
         return;
 
-    m_statsLastTimestamp = alert->timestamp();
+    sub.statsTimestamp = alert->timestamp();
 
     const auto stats = alert->counters();
-
-    m_status.hasIncomingConnections = static_cast<bool>(stats[m_metricIndices.net.hasIncomingConnections]);
 
     const int64_t ipOverheadDownload = stats[m_metricIndices.net.recvIPOverheadBytes];
     const int64_t ipOverheadUpload = stats[m_metricIndices.net.sentIPOverheadBytes];
     const int64_t totalDownload = stats[m_metricIndices.net.recvBytes] + ipOverheadDownload;
     const int64_t totalUpload = stats[m_metricIndices.net.sentBytes] + ipOverheadUpload;
-    const int64_t totalPayloadDownload = stats[m_metricIndices.net.recvPayloadBytes];
-    const int64_t totalPayloadUpload = stats[m_metricIndices.net.sentPayloadBytes];
-    const int64_t trackerDownload = stats[m_metricIndices.net.recvTrackerBytes];
-    const int64_t trackerUpload = stats[m_metricIndices.net.sentTrackerBytes];
-    const int64_t dhtDownload = stats[m_metricIndices.dht.dhtBytesIn];
-    const int64_t dhtUpload = stats[m_metricIndices.dht.dhtBytesOut];
 
     const auto calcRate = [interval](const qint64 previous, const qint64 current) -> qint64
     {
@@ -6597,71 +6702,113 @@ void SessionImpl::handleSessionStatsAlert(const lt::session_stats_alert *alert)
         return (((current - previous) * lt::microseconds(1s).count()) / interval);
     };
 
-    m_status.downloadRate = calcRate(m_status.totalDownload, totalDownload);
-    m_status.uploadRate = calcRate(m_status.totalUpload, totalUpload);
-    m_status.ipOverheadDownloadRate = calcRate(m_status.ipOverheadDownload, ipOverheadDownload);
-    m_status.ipOverheadUploadRate = calcRate(m_status.ipOverheadUpload, ipOverheadUpload);
-    m_status.dhtDownloadRate = calcRate(m_status.dhtDownload, dhtDownload);
-    m_status.dhtUploadRate = calcRate(m_status.dhtUpload, dhtUpload);
-    m_status.trackerDownloadRate = calcRate(m_status.trackerDownload, trackerDownload);
-    m_status.trackerUploadRate = calcRate(m_status.trackerUpload, trackerUpload);
+    sub.downloadRate = calcRate(sub.totalDownload, totalDownload);
+    sub.uploadRate = calcRate(sub.totalUpload, totalUpload);
+    sub.ipOverheadDownloadRate = calcRate(sub.ipOverheadDownload, ipOverheadDownload);
+    sub.ipOverheadUploadRate = calcRate(sub.ipOverheadUpload, ipOverheadUpload);
+    sub.dhtDownloadRate = calcRate(sub.dhtDownload, stats[m_metricIndices.dht.dhtBytesIn]);
+    sub.dhtUploadRate = calcRate(sub.dhtUpload, stats[m_metricIndices.dht.dhtBytesOut]);
+    sub.trackerDownloadRate = calcRate(sub.trackerDownload, stats[m_metricIndices.net.recvTrackerBytes]);
+    sub.trackerUploadRate = calcRate(sub.trackerUpload, stats[m_metricIndices.net.sentTrackerBytes]);
 
-    m_status.totalPayloadDownload = totalPayloadDownload;
-    m_status.totalPayloadUpload = totalPayloadUpload;
-    m_status.ipOverheadDownload = ipOverheadDownload;
-    m_status.ipOverheadUpload = ipOverheadUpload;
-    m_status.trackerDownload = trackerDownload;
-    m_status.trackerUpload = trackerUpload;
-    m_status.dhtDownload = dhtDownload;
-    m_status.dhtUpload = dhtUpload;
-    m_status.totalWasted = stats[m_metricIndices.net.recvRedundantBytes]
+    sub.totalDownload = totalDownload;
+    sub.totalUpload = totalUpload;
+    sub.ipOverheadDownload = ipOverheadDownload;
+    sub.ipOverheadUpload = ipOverheadUpload;
+    sub.dhtDownload = stats[m_metricIndices.dht.dhtBytesIn];
+    sub.dhtUpload = stats[m_metricIndices.dht.dhtBytesOut];
+    sub.trackerDownload = stats[m_metricIndices.net.recvTrackerBytes];
+    sub.trackerUpload = stats[m_metricIndices.net.sentTrackerBytes];
+    sub.totalPayloadDownload = stats[m_metricIndices.net.recvPayloadBytes];
+    sub.totalPayloadUpload = stats[m_metricIndices.net.sentPayloadBytes];
+    sub.totalWasted = stats[m_metricIndices.net.recvRedundantBytes]
             + stats[m_metricIndices.net.recvFailedBytes];
-    m_status.dhtNodes = stats[m_metricIndices.dht.dhtNodes];
-    m_status.diskReadQueue = stats[m_metricIndices.peer.numPeersUpDisk];
-    m_status.diskWriteQueue = stats[m_metricIndices.peer.numPeersDownDisk];
-    m_status.peersCount = stats[m_metricIndices.peer.numPeersConnected];
+    sub.dhtNodes = stats[m_metricIndices.dht.dhtNodes];
+    sub.diskReadQueue = stats[m_metricIndices.peer.numPeersUpDisk];
+    sub.diskWriteQueue = stats[m_metricIndices.peer.numPeersDownDisk];
+    sub.peersCount = stats[m_metricIndices.peer.numPeersConnected];
+    sub.queuedTrackerAnnounces = stats[m_metricIndices.tracker.numQueuedTrackerAnnounces];
+    sub.hasIncomingConnections = static_cast<bool>(stats[m_metricIndices.net.hasIncomingConnections]);
+    sub.diskBlocksInUse = stats[m_metricIndices.disk.diskBlocksInUse];
+    sub.queuedDiskJobs = stats[m_metricIndices.disk.queuedDiskJobs];
+    sub.diskJobs = stats[m_metricIndices.disk.writeJobs] + stats[m_metricIndices.disk.readJobs]
+            + stats[m_metricIndices.disk.hashJobs];
+    sub.diskJobTime = stats[m_metricIndices.disk.diskJobTime];
+    sub.requestLatency = stats[m_metricIndices.disk.requestLatency];
 
-    m_status.queuedTrackerAnnounces = stats[m_metricIndices.tracker.numQueuedTrackerAnnounces];
+    // Combine across sub-sessions: cumulative counters are summed,
+    // gauges take max (dhtNodes) or sum (peers, queues).
+    const qint64 prevTotalDownload = m_status.totalDownload;
+    const qint64 prevTotalUpload = m_status.totalUpload;
 
-    if (totalDownload > m_status.totalDownload)
+    m_status.hasIncomingConnections = false;
+    m_status.downloadRate = 0;
+    m_status.uploadRate = 0;
+    m_status.ipOverheadDownloadRate = 0;
+    m_status.ipOverheadUploadRate = 0;
+    m_status.dhtDownloadRate = 0;
+    m_status.dhtUploadRate = 0;
+    m_status.trackerDownloadRate = 0;
+    m_status.trackerUploadRate = 0;
+    m_status.totalDownload = 0;
+    m_status.totalUpload = 0;
+    m_status.totalPayloadDownload = 0;
+    m_status.totalPayloadUpload = 0;
+    m_status.ipOverheadDownload = 0;
+    m_status.ipOverheadUpload = 0;
+    m_status.trackerDownload = 0;
+    m_status.trackerUpload = 0;
+    m_status.dhtDownload = 0;
+    m_status.dhtUpload = 0;
+    m_status.totalWasted = 0;
+    m_status.dhtNodes = 0;
+    m_status.diskReadQueue = 0;
+    m_status.diskWriteQueue = 0;
+    m_status.peersCount = 0;
+    m_status.queuedTrackerAnnounces = 0;
+    m_cacheStatus.totalUsedBuffers = 0;
+    m_cacheStatus.jobQueueLength = 0;
+    qint64 diskJobTimeTotal = 0;
+    qint64 diskJobsTotal = 0;
+    qint64 maxRequestLatency = 0;
+    for (const SubSession &s : m_subSessions)
     {
-        m_status.totalDownload = totalDownload;
+        m_status.hasIncomingConnections |= s.hasIncomingConnections;
+        m_status.downloadRate += s.downloadRate;
+        m_status.uploadRate += s.uploadRate;
+        m_status.ipOverheadDownloadRate += s.ipOverheadDownloadRate;
+        m_status.ipOverheadUploadRate += s.ipOverheadUploadRate;
+        m_status.dhtDownloadRate += s.dhtDownloadRate;
+        m_status.dhtUploadRate += s.dhtUploadRate;
+        m_status.trackerDownloadRate += s.trackerDownloadRate;
+        m_status.trackerUploadRate += s.trackerUploadRate;
+        m_status.totalDownload += s.totalDownload;
+        m_status.totalUpload += s.totalUpload;
+        m_status.totalPayloadDownload += s.totalPayloadDownload;
+        m_status.totalPayloadUpload += s.totalPayloadUpload;
+        m_status.ipOverheadDownload += s.ipOverheadDownload;
+        m_status.ipOverheadUpload += s.ipOverheadUpload;
+        m_status.trackerDownload += s.trackerDownload;
+        m_status.trackerUpload += s.trackerUpload;
+        m_status.dhtDownload += s.dhtDownload;
+        m_status.dhtUpload += s.dhtUpload;
+        m_status.totalWasted += s.totalWasted;
+        m_status.dhtNodes = std::max<qint64>(m_status.dhtNodes, s.dhtNodes);
+        m_status.diskReadQueue += s.diskReadQueue;
+        m_status.diskWriteQueue += s.diskWriteQueue;
+        m_status.peersCount += s.peersCount;
+        m_status.queuedTrackerAnnounces += s.queuedTrackerAnnounces;
+        m_cacheStatus.totalUsedBuffers += s.diskBlocksInUse;
+        m_cacheStatus.jobQueueLength += s.queuedDiskJobs;
+        diskJobTimeTotal += s.diskJobTime;
+        diskJobsTotal += s.diskJobs;
+        maxRequestLatency = std::max<qint64>(maxRequestLatency, s.requestLatency);
+    }
+    m_cacheStatus.averageJobTime = (diskJobsTotal > 0) ? (diskJobTimeTotal / diskJobsTotal) : 0;
+    m_cacheStatus.requestLatency = maxRequestLatency;
+
+    if ((m_status.totalDownload > prevTotalDownload) || (m_status.totalUpload > prevTotalUpload))
         m_isStatisticsDirty = true;
-    }
-
-    if (totalUpload > m_status.totalUpload)
-    {
-        m_status.totalUpload = totalUpload;
-        m_isStatisticsDirty = true;
-    }
-
-    m_status.allTimeDownload = m_previouslyDownloaded + m_status.totalDownload;
-    m_status.allTimeUpload = m_previouslyUploaded + m_status.totalUpload;
-
-    if (m_saveStatisticsInterval > 0)
-    {
-        const auto saveInterval = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::minutes(m_saveStatisticsInterval));
-        if (m_statisticsLastUpdateTimer.hasExpired(saveInterval.count()))
-        {
-            saveStatistics();
-        }
-    }
-
-    m_cacheStatus.totalUsedBuffers = stats[m_metricIndices.disk.diskBlocksInUse];
-    m_cacheStatus.jobQueueLength = stats[m_metricIndices.disk.queuedDiskJobs];
-
-#ifndef QBT_USES_LIBTORRENT2
-    const int64_t numBlocksRead = stats[m_metricIndices.disk.numBlocksRead];
-    const int64_t numBlocksCacheHits = stats[m_metricIndices.disk.numBlocksCacheHits];
-    m_cacheStatus.readRatio = static_cast<qreal>(numBlocksCacheHits) / std::max<int64_t>((numBlocksCacheHits + numBlocksRead), 1);
-#endif
-
-    const int64_t totalJobs = stats[m_metricIndices.disk.writeJobs] + stats[m_metricIndices.disk.readJobs]
-                  + stats[m_metricIndices.disk.hashJobs];
-    m_cacheStatus.averageJobTime = (totalJobs > 0)
-                                   ? (stats[m_metricIndices.disk.diskJobTime] / totalJobs) : 0;
-
-    m_cacheStatus.requestLatency = stats[m_metricIndices.disk.requestLatency];
 
     // Use the sum of per-torrent payload rates instead of session-level
     // instantaneous rate calculation. Per-torrent rates are smoothed by
@@ -6742,11 +6889,6 @@ void SessionImpl::handleStateUpdateAlert(const lt::state_update_alert *alert)
 
     if (m_needSaveTorrentsQueue)
         saveTorrentsQueue();
-
-    if (m_refreshEnqueued)
-        m_refreshEnqueued = false;
-    else
-        enqueueRefresh();
 }
 
 void SessionImpl::handleSocks5Alert(const lt::socks5_alert *alert) const
